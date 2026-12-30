@@ -1,5 +1,7 @@
 # Kubernetes Cloud Controller Manager for Alibaba Cloud
 
+[OpenShift P2.9 OIDC deployment and offline verification](docs/OIDC-OPENSHIFT.md)
+
 Thank you for visiting the cloud-provider-alibaba-cloud repository!
 
 

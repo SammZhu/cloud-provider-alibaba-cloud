@@ -1,0 +1,28 @@
+---
+- name: Verify the vendored CCM identity implementation offline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    GOPROXY: "off"
+    GOWORK: "off"
+    GOTOOLCHAIN: local
+  tasks:
+    - name: Exercise legacy selection and concurrent SDK rotation against loopback TLS
+      ansible.builtin.command:
+        cmd: go test -mod=vendor -race -p 4 -count=1 -v ./pkg/provider/alibaba/base
+        chdir: "{{ playbook_dir }}/.."
+      environment:
+        CGO_ENABLED: "1"
+      changed_when: false
+      register: tests
+      failed_when: >-
+        tests.rc != 0 or 'PASS: TestOIDCRefreshBothSDKs' not in tests.stdout or 'PASS: TestOIDCSelection' not in tests.stdout
+
+    - name: Compile the manager without publishing an artifact
+      ansible.builtin.command:
+        cmd: go build -mod=vendor -p 4 -o /dev/null ./cmd/manager
+        chdir: "{{ playbook_dir }}/.."
+      changed_when: false
+      environment:
+        CGO_ENABLED: "0"

@@ -61,8 +61,9 @@ var log = klogr.New().WithName("clientMgr")
 
 // ClientMgr client manager for aliyun sdk
 type ClientMgr struct {
-	stop   <-chan struct{}
-	Region string
+	stop     <-chan struct{}
+	workload *workloadCredentials
+	Region   string
 
 	Meta prvd.IMetaData
 	ECS  *ecs.Client
@@ -83,6 +84,15 @@ func NewClientMgr() (*ClientMgr, error) {
 		return nil, fmt.Errorf("load cloud config %s error: %s", ctrlCfg.ControllerCFG.CloudConfigPath, err.Error())
 	}
 
+	workload, err := workloadProvider()
+	if err != nil {
+		return nil, err
+	}
+	if workload != nil {
+		if _, err := workload.GetCredentials(); err != nil {
+			return nil, err
+		}
+	}
 	meta := NewMetaData()
 	CLUSTER_ID = meta.ClusterID()
 	region, err := meta.Region()
@@ -90,12 +100,22 @@ func NewClientMgr() (*ClientMgr, error) {
 		return nil, fmt.Errorf("can not determin region: %s", err.Error())
 	}
 
-	credential := &credentials.StsTokenCredential{
+	initial := &credentials.StsTokenCredential{
 		AccessKeyId:       "key",
 		AccessKeySecret:   "secret",
 		AccessKeyStsToken: "",
 	}
 
+	var credential interface{} = initial
+	if workload != nil {
+		credential = legacyAdapter{workload}
+	}
+	makeConfig := func() *openapi.Config {
+		if workload != nil {
+			return workload.openAPI(region, ctrlCfg.ControllerCFG.NetWork)
+		}
+		return openapiCfg(region, initial, ctrlCfg.ControllerCFG.NetWork)
+	}
 	ecli, err := ecs.NewClientWithOptions(region, clientCfg(), credential)
 	if err != nil {
 		return nil, fmt.Errorf("initialize alibaba ecs client: %s", err.Error())
@@ -153,30 +173,36 @@ func NewClientMgr() (*ClientMgr, error) {
 	esscli.AppendUserAgent(AgentClusterId, CLUSTER_ID)
 
 	// new sdk
-	nlbcli, err := nlb.NewClient(openapiCfg(region, credential, ctrlCfg.ControllerCFG.NetWork))
+	nlbcli, err := nlb.NewClient(makeConfig())
 	if err != nil {
 		return nil, fmt.Errorf("initialize alibaba nlb client: %s", err.Error())
 	}
 
-	eflocli, err := efloController.NewClient(openapiCfg(region, credential, ctrlCfg.ControllerCFG.NetWork))
+	eflocli, err := efloController.NewClient(makeConfig())
 	if err != nil {
 		return nil, fmt.Errorf("initialize alibaba eflo client: %s", err.Error())
 	}
 
 	auth := &ClientMgr{
-		Meta:   meta,
-		ECS:    ecli,
-		VPC:    vpcli,
-		SLB:    slbcli,
-		PVTZ:   pvtzcli,
-		ALB:    albcli,
-		NLB:    nlbcli,
-		SLS:    slscli,
-		CAS:    cascli,
-		ESS:    esscli,
-		EFLO:   eflocli,
-		Region: region,
-		stop:   make(<-chan struct{}, 1),
+		workload: workload,
+		Meta:     meta,
+		ECS:      ecli,
+		VPC:      vpcli,
+		SLB:      slbcli,
+		PVTZ:     pvtzcli,
+		ALB:      albcli,
+		NLB:      nlbcli,
+		SLS:      slscli,
+		CAS:      cascli,
+		ESS:      esscli,
+		EFLO:     eflocli,
+		Region:   region,
+		stop:     make(<-chan struct{}, 1),
+	}
+	if workload != nil {
+		if err := configureEndpoints(auth, region); err != nil {
+			return nil, err
+		}
 	}
 	return auth, nil
 }
@@ -184,40 +210,38 @@ func NewClientMgr() (*ClientMgr, error) {
 func (mgr *ClientMgr) Start(
 	settoken func(mgr *ClientMgr, token *DefaultToken) error,
 ) error {
-	initialized := false
-	tokenAuth := mgr.GetTokenAuth()
-
-	tokenfunc := func() {
-		token, err := tokenAuth.NextToken()
-		if err != nil {
-			log.Error(err, "fail to get next token")
-		}
-		err = settoken(mgr, token)
-		if err != nil {
-			log.Error(err, "fail to set token")
-			return
-		}
-		initialized = true
+	// OIDC signs each request through a shared refreshing provider.
+	if mgr.workload != nil {
+		return nil
 	}
-
-	go wait.Until(
-		func() { tokenfunc() },
-		TokenSyncPeriod,
-		mgr.stop,
-	)
-
-	return wait.ExponentialBackoff(
-		wait.Backoff{
-			Steps:    7,
-			Duration: 1 * time.Second,
-			Jitter:   1,
-			Factor:   2,
-		}, func() (done bool, err error) {
-			tokenfunc()
-			log.Info("wait for Token ready")
-			return initialized, nil
-		},
-	)
+	tokenAuth := mgr.GetTokenAuth()
+	refresh := func() bool {
+		token, err := tokenAuth.NextToken()
+		if err != nil || token == nil {
+			log.Info("credential retrieval failed")
+			return false
+		}
+		if settoken(mgr, token) != nil {
+			log.Info("credential update failed")
+			return false
+		}
+		return true
+	}
+	err := wait.ExponentialBackoff(wait.Backoff{Steps: 7, Duration: time.Second, Jitter: 1, Factor: 2}, func() (bool, error) { return refresh(), nil })
+	// Start periodic retries only after startup attempts have completed.
+	go func() {
+		ticker := time.NewTicker(TokenSyncPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-mgr.stop:
+				return
+			case <-ticker.C:
+				refresh()
+			}
+		}
+	}()
+	return err
 }
 
 func (mgr *ClientMgr) GetTokenAuth() TokenAuth {
@@ -247,6 +271,9 @@ func (mgr *ClientMgr) GetTokenAuth() TokenAuth {
 }
 
 func RefreshToken(mgr *ClientMgr, token *DefaultToken) error {
+	if mgr.workload != nil {
+		return errIdentity
+	}
 	log.V(5).Info("refresh token", "region", token.Region)
 	credential := &credentials.StsTokenCredential{
 		AccessKeyId:       token.AccessKeyId,
@@ -298,8 +325,12 @@ func RefreshToken(mgr *ClientMgr, token *DefaultToken) error {
 	if err != nil {
 		return fmt.Errorf("init eflo controller sts token config: %s", err.Error())
 	}
+	return configureEndpoints(mgr, token.Region)
+}
+
+func configureEndpoints(mgr *ClientMgr, region string) error {
 	// fix eflo endpoint
-	ep, err := mgr.EFLO.GetEndpoint(dara.String("eflo-controller"), dara.String(token.Region),
+	ep, err := mgr.EFLO.GetEndpoint(dara.String("eflo-controller"), dara.String(region),
 		dara.String("regional"), dara.String(ctrlCfg.ControllerCFG.NetWork), nil, nil, nil)
 	if err != nil {
 		return fmt.Errorf("init eflo controller endpint config: %s", err.Error())
