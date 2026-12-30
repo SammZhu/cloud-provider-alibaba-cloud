@@ -1,7 +1,9 @@
 name: CCM offline verification
 on:
   push:
-    branches: [feat/p29-ccm-oidc]
+    branches: [feat/p29-ccm-oidc, apsara-response-shapes]
+  pull_request:
+    branches: [apsara-response-shapes]
 permissions:
   contents: read
 jobs:
